@@ -12,9 +12,10 @@
     "start": "node serverRuntime.js",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist",
+    "clean": "rm -rf public",
     "lint": "tsc --noEmit",
     "test": "node --test",
+    "test:db": "node --test tests/security.test.js",
     "migrate:products": "node scripts/migrate-products-to-vercel.js",
     "migrate:schema": "node scripts/migrate-schema.js"
   },

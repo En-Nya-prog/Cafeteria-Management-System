@@ -1,0 +1,423 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import test from "node:test";
+import express from "express";
+import { registerMealsRoutes } from "../server/routes/mealsRoutes.js";
+import { registerOrdersRoutes } from "../server/routes/ordersRoutes.js";
+import { registerCommunityRoutes } from "../server/routes/communityRoutes.js";
+
+const dispatch = (app, { method, url, body }) =>
+  new Promise((resolve, reject) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = url;
+    req.originalUrl = url;
+    req.headers = { "content-type": "application/json" };
+    req.body = body;
+    req.socket = {};
+    req.connection = {};
+
+    const headers = {};
+    let statusCode = 200;
+    let payload = "";
+    const res = new EventEmitter();
+    res.statusCode = 200;
+    res.locals = {};
+    res.setHeader = (k, v) => {
+      headers[k.toLowerCase()] = v;
+    };
+    res.getHeader = (k) => headers[k.toLowerCase()];
+    res.removeHeader = (k) => delete headers[k.toLowerCase()];
+    res.set = (k, v) => {
+      if (typeof k === "object") Object.entries(k).forEach(([key, val]) => res.setHeader(key, val));
+      else res.setHeader(k, v);
+      return res;
+    };
+    res.status = (code) => {
+      statusCode = code;
+      res.statusCode = code;
+      return res;
+    };
+    res.json = (data) => {
+      payload = data;
+      resolve({ status: statusCode, body: payload, headers });
+      return res;
+    };
+    res.send = (data) => {
+      payload = data;
+      resolve({ status: statusCode, body: payload, headers });
+      return res;
+    };
+    res.end = (data) => {
+      if (data) payload = data;
+      resolve({ status: statusCode, body: payload, headers });
+      return res;
+    };
+
+    app.handle(req, res, (err) => {
+      if (err) {
+        const statusCode = Number.isInteger(err.statusCode) ? err.statusCode : 500;
+        resolve({ status: statusCode, body: { message: err.message }, headers });
+      }
+      else resolve({ status: 404, body: null, headers });
+    });
+  });
+
+test("PATCH /api/preorders/:id allows Admin to update Seller-assigned pre-order", async () => {
+  const queries = [];
+  const db = {
+    transaction: (fn) => (...args) => fn(...args),
+    prepare: (sql) => ({
+      get: async () => ({
+        id: "pre-1",
+        meal_id: "meal-1",
+        meal_name: "Waakye",
+        owner_id: "seller-1",
+        seller_id: "seller-1",
+        user_id: "buyer-1",
+        quantity: 2,
+        pickup_date: "2026-12-01",
+        pickup_time: "12:00",
+        status: "Pending",
+      }),
+      run: async (...params) => {
+        queries.push({ sql, params });
+        if (sql.includes("UPDATE preorders")) {
+          assert.match(sql, /\? = \? OR seller_id IS NULL OR seller_id = \?/);
+          assert.equal(params[4], "Admin");
+          assert.equal(params[5], "Admin");
+          return { changes: 1 };
+        }
+        return { changes: 1 };
+      },
+      all: async () => [],
+    }),
+  };
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "admin-1", role: "Admin", name: "Admin" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerOrdersRoutes(app, {
+    db,
+    authenticate: pass,
+    isStaff: pass,
+    isBuyer: pass,
+    paymentInitializationRateLimit: pass,
+    paymentVerificationRateLimit: pass,
+    paymentsService: {},
+    appBaseUrl: "http://localhost:3000",
+    syncToCsv: async () => {},
+  });
+
+  const res = await dispatch(app, {
+    method: "PATCH",
+    url: "/api/preorders/pre-1",
+    body: { status: "Ready" },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { success: true, status: "Ready" });
+  assert.ok(queries.some((q) => q.sql.includes("INSERT INTO user_notifications")));
+});
+
+test("POST /api/payments/initialize marks reservation failed if Paystack initialize fails", async () => {
+  const statusUpdates = [];
+  const db = {
+    transaction: (fn) => (...args) => fn(...args),
+    prepare: (sql) => ({
+      get: async () => {
+        if (sql.includes("FROM meals")) {
+          return {
+            id: "meal-1",
+            name: "Jollof",
+            price: 20,
+            stock: 10,
+            availability_status: "available",
+            available_start: "00:00",
+            available_end: "23:59",
+            available_days: "0,1,2,3,4,5,6",
+          };
+        }
+        return { quantity: 0 };
+      },
+      run: async (...params) => {
+        if (sql.includes("UPDATE payments SET status = 'failed'")) {
+          statusUpdates.push(params[0]);
+        }
+        return { changes: 1 };
+      },
+      all: async () => [],
+    }),
+  };
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "buyer-1", role: "Buyer", name: "Buyer", email: "buyer@example.com" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerOrdersRoutes(app, {
+    db,
+    authenticate: pass,
+    isStaff: pass,
+    isBuyer: pass,
+    paymentInitializationRateLimit: pass,
+    paymentVerificationRateLimit: pass,
+    paymentsService: {
+      paystackRequest: async () => {
+        throw Object.assign(new Error("Paystack unavailable"), { statusCode: 502 });
+      },
+    },
+    appBaseUrl: "https://cafeteria.example",
+    syncToCsv: async () => {},
+  });
+
+  const res = await dispatch(app, {
+    method: "POST",
+    url: "/api/payments/initialize",
+    body: { cart: [{ meal_id: "meal-1", quantity: 1 }] },
+  });
+  assert.equal(res.status, 502);
+  assert.equal(statusUpdates.length, 1);
+  assert.match(statusUpdates[0], /^ebd_/);
+});
+
+test("POST /api/sales records walk-in sales as completed and syncs CSV", async () => {
+  let insertedCompleted = false;
+  let csvSynced = false;
+  const db = {
+    transaction: (fn) => (...args) => fn(...args),
+    prepare: (sql) => ({
+      get: async () => {
+        if (sql.includes("FROM meals")) {
+          return { id: "meal-1", price: 15, stock: 5, availability_status: "available" };
+        }
+        return { quantity: 0 };
+      },
+      run: async () => {
+        if (sql.includes("INSERT INTO sales") && sql.includes("'completed'")) {
+          insertedCompleted = true;
+        }
+        return { changes: 1 };
+      },
+    }),
+  };
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "seller-1", role: "Seller", name: "Seller" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerOrdersRoutes(app, {
+    db,
+    authenticate: pass,
+    isStaff: pass,
+    isBuyer: pass,
+    paymentInitializationRateLimit: pass,
+    paymentVerificationRateLimit: pass,
+    paymentsService: {},
+    appBaseUrl: "http://localhost:3000",
+    syncToCsv: async () => {
+      csvSynced = true;
+    },
+  });
+
+  const res = await dispatch(app, {
+    method: "POST",
+    url: "/api/sales",
+    body: { meal_id: "meal-1", quantity: 1 },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(insertedCompleted, true);
+  assert.equal(csvSynced, true);
+});
+
+test("POST /api/meals skips buyer notifications when notify_buyers is false", async () => {
+  let queriedBuyers = false;
+  const db = {
+    prepare: (sql) => ({
+      get: async () => {
+        if (sql.includes("INSERT INTO meals")) return { id: "meal-1", item_code: 1 };
+        return { seller_id: null };
+      },
+      all: async () => {
+        if (sql.includes("FROM users")) queriedBuyers = true;
+        return [];
+      },
+      run: async () => ({ changes: 1 }),
+    }),
+  };
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "admin-1", role: "Admin", name: "Admin" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerMealsRoutes(app, {
+    db,
+    isStaff: pass,
+    isVercel: true,
+    uploadsDir: "/tmp",
+    appBaseUrl: "https://cafeteria.example",
+    syncToCsv: async () => {},
+  });
+
+  const res = await dispatch(app, {
+    method: "POST",
+    url: "/api/meals",
+    body: {
+      id: "meal-1",
+      name: "Waakye",
+      category: "Lunch Meals",
+      price: 20,
+      stock: 10,
+      available_start: "11:30",
+      available_end: "15:00",
+      notify_buyers: false,
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.notifications, undefined);
+  assert.equal(queriedBuyers, false);
+});
+
+test("POST /api/sales refuses a Seller walk-in sale for another Seller's meal", async () => {
+  let insertedSale = false;
+  const db = {
+    transaction: (fn) => (...args) => fn(...args),
+    prepare: (sql) => ({
+      get: async () => {
+        if (sql.includes("FROM meals")) {
+          return {
+            id: "meal-1",
+            price: 15,
+            stock: 5,
+            availability_status: "available",
+            seller_id: "seller-owner",
+          };
+        }
+        return { quantity: 0 };
+      },
+      run: async (sql) => {
+        if (String(sql).includes("INSERT INTO sales")) insertedSale = true;
+        return { changes: 1 };
+      },
+      all: async () => [],
+    }),
+  };
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "seller-other", role: "Seller", name: "Other Seller" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerOrdersRoutes(app, {
+    db,
+    authenticate: pass,
+    isStaff: pass,
+    isBuyer: pass,
+    paymentInitializationRateLimit: pass,
+    paymentVerificationRateLimit: pass,
+    paymentsService: {},
+    appBaseUrl: "http://localhost:3000",
+    syncToCsv: async () => {},
+  });
+
+  const res = await dispatch(app, {
+    method: "POST",
+    url: "/api/sales",
+    body: { meal_id: "meal-1", quantity: 1 },
+  });
+  assert.equal(res.status, 403);
+  assert.equal(insertedSale, false);
+});
+
+test("POST /api/preorders rejects stock already reserved by another pre-order", async () => {
+  const db = {
+    transaction: (fn) => (...args) => fn(...args),
+    prepare: (sql) => ({
+      get: async () => {
+        if (sql.includes("FROM meals")) {
+          return {
+            id: "meal-1",
+            seller_id: null,
+            name: "Waakye",
+            stock: 1,
+            availability_status: "available",
+            available_start: "00:00",
+            available_end: "23:59",
+            available_days: "0,1,2,3,4,5,6",
+          };
+        }
+        if (sql.includes("FROM preorders")) return { quantity: 1 };
+        return { quantity: 0 };
+      },
+      run: async () => ({ changes: 1 }),
+      all: async () => [],
+    }),
+  };
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "buyer-1", role: "Buyer", name: "Buyer" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerOrdersRoutes(app, {
+    db,
+    authenticate: pass,
+    isStaff: pass,
+    isBuyer: pass,
+    paymentInitializationRateLimit: pass,
+    paymentVerificationRateLimit: pass,
+    paymentsService: {},
+    appBaseUrl: "http://localhost:3000",
+    syncToCsv: async () => {},
+  });
+
+  const res = await dispatch(app, {
+    method: "POST",
+    url: "/api/preorders",
+    body: { meal_id: "meal-1", quantity: 1, pickup_time: "23:58", pickup_date: "2099-12-31" },
+  });
+  assert.equal(res.status, 409);
+});
+
+test("GET /api/feedback is restricted to Buyer-owned feedback", async () => {
+  let scopedSql = "";
+  const db = {
+    prepare: (sql) => ({
+      get: async () => null,
+      all: async (...params) => {
+        scopedSql = sql;
+        assert.deepEqual(params, ["buyer-1"]);
+        return [{ id: "feedback-1", user_id: "buyer-1", meal_id: "meal-1" }];
+      },
+      run: async () => ({ changes: 1 }),
+    }),
+  };
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "buyer-1", role: "Buyer", name: "Buyer" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerCommunityRoutes(app, {
+    db,
+    authenticate: pass,
+    isAdmin: pass,
+    isStaff: pass,
+    isBuyer: pass,
+  });
+
+  const res = await dispatch(app, { method: "GET", url: "/api/feedback" });
+  assert.equal(res.status, 200);
+  assert.match(scopedSql, /WHERE user_id = \?/);
+  assert.deepEqual(res.body, [{ id: "feedback-1", user_id: "buyer-1", meal_id: "meal-1" }]);
+});
