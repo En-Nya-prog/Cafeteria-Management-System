@@ -135,7 +135,7 @@ export const CartView = ({
                   <Smartphone size={20} />
                   <div>
                     <span className="payment-method-name">Secure checkout with Paystack</span>
-                    <span className="payment-method-desc">Choose Mobile Money or card on the secure checkout page</span>
+                    <span className="payment-method-desc">Choose Mobile Money or card in the secure checkout popup</span>
                   </div>
                 </div>
               </div>

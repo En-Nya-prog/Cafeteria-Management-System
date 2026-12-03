@@ -123,6 +123,7 @@ Rows that conflict with an existing PostgreSQL ID or email are skipped and count
 
 - Uploaded images and the CSV export live on the Render disk at `/var/data`. The disk is not replicated across instances.
 - Payment reservations expire after 30 minutes. Successful payments received after expiry or when stock cannot be fulfilled are flagged for staff review rather than silently discarded.
+- Buyer checkout uses Paystack's secure popup; the server initializes and verifies every transaction. Only Administrators can view global sales analytics, while Sellers retain access to their own operational order queue.
 - Configure and periodically test PostgreSQL backups, recovery, Paystack webhook delivery, admin access recovery, and application logs.
 - Production sessions use secure, HTTP-only cookies. HTTPS is required.
 

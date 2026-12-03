@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { Role } from "../types.js";
 import { SyncService } from "../services/SyncServiceRuntime.js";
 import { useAppMessages } from "../AppMessages.jsx";
 import { Badge, Button, Card } from "../components/UI.jsx";
@@ -13,7 +14,7 @@ const ORDER_STATUS_LABELS = {
   cancelled: "Cancelled",
 };
 
-export const OrdersView = ({ sales, meals, fetchData, salesError }) => {
+export const OrdersView = ({ sales, meals, user, fetchData, salesError }) => {
   const { notify } = useAppMessages();
   const [saving, setSaving] = useState(null);
   const statusLabel = (value) => ORDER_STATUS_LABELS[value] || value || "New Order";
@@ -76,7 +77,7 @@ export const OrdersView = ({ sales, meals, fetchData, salesError }) => {
                 <th>Meal</th>
                 <th>Buyer</th>
                 <th>Qty</th>
-                <th>Amount</th>
+                {user?.role === Role.ADMIN && <th>Amount</th>}
                 <th>Payment</th>
                 <th>Status</th>
                 <th>Pickup (Ghana time)</th>
@@ -90,7 +91,7 @@ export const OrdersView = ({ sales, meals, fetchData, salesError }) => {
                   <td>{sale.meal_name || meals.find((m) => m.id === sale.meal_id)?.name || "Meal"}</td>
                   <td>{sale.customer_name || "Buyer"}</td>
                   <td>{sale.quantity}</td>
-                  <td>₵{Number(sale.total_price || 0).toFixed(2)}</td>
+                  {user?.role === Role.ADMIN && <td>₵{Number(sale.total_price || 0).toFixed(2)}</td>}
                   <td>
                     <Badge variant={sale.payment_status === "paid" ? "success" : "warning"}>
                       {sale.payment_status || "Recorded"}
@@ -107,7 +108,9 @@ export const OrdersView = ({ sales, meals, fetchData, salesError }) => {
               ))}
               {sales.length === 0 && (
                 <tr>
-                  <td colSpan="9">{salesError ? `Orders could not be loaded: ${salesError}` : "No orders yet."}</td>
+                  <td colSpan={user?.role === Role.ADMIN ? 9 : 8}>
+                    {salesError ? `Orders could not be loaded: ${salesError}` : "No orders yet."}
+                  </td>
                 </tr>
               )}
             </tbody>

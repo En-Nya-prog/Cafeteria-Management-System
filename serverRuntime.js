@@ -255,6 +255,7 @@ export async function createApp(expressFramework = express, httpServer) {
   registerOrdersRoutes(app, {
     db,
     authenticate,
+    isAdmin,
     isStaff,
     isBuyer,
     paymentInitializationRateLimit,

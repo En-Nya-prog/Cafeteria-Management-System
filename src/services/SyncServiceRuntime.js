@@ -306,6 +306,17 @@ export const SyncService = {
     }
   },
 
+  async getOrders() {
+    try {
+      const res = await fetch(`${API_BASE}/orders`, { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { error: data.message || `Orders request failed (HTTP ${res.status}).` };
+      return Array.isArray(data) ? data : { error: data.message || "Orders endpoint returned an invalid response." };
+    } catch (error) {
+      return { error: error?.message || "Unable to connect to the orders service." };
+    }
+  },
+
   async getMyOrders() {
     const res = await fetch(`${API_BASE}/my-orders`);
     if (!res.ok) throw await readError(res, "Unable to load your orders");

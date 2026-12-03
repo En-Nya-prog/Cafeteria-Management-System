@@ -16,6 +16,7 @@ export function registerOrdersRoutes(
   {
     db,
     authenticate,
+    isAdmin,
     isStaff,
     isBuyer,
     paymentInitializationRateLimit,
@@ -27,34 +28,46 @@ export function registerOrdersRoutes(
 ) {
   app.get(
     "/api/sales",
-    isStaff,
+    isAdmin,
     asyncHandler(async (req, res) => {
       res.set("Cache-Control", "no-store, max-age=0");
       const sales =
-        req.user.role === SELLER_ROLE
-          ? await db
-              .prepare(`
-                SELECT s.*, m.name AS meal_name, m.image_url, m.seller_id AS meal_seller_id,
-                  a.seller_id AS assigned_seller_id, a.status AS assignment_status,
-                  p.status AS payment_status, p.reference AS order_reference
-                FROM sales s JOIN meals m ON m.id = s.meal_id
-                LEFT JOIN order_assignments a ON a.sale_id = s.id
-                LEFT JOIN payments p ON p.reference = s.reference
-                WHERE m.seller_id = ? OR (m.seller_id IS NULL AND (a.seller_id IS NULL OR a.seller_id = ?))
-                ORDER BY s.timestamp DESC
-              `)
-              .all(req.user.id, req.user.id)
-          : await db
-              .prepare(`
-                SELECT s.*, m.name AS meal_name, a.seller_id AS assigned_seller_id,
-                  a.status AS assignment_status, p.status AS payment_status, p.reference AS order_reference
-                FROM sales s LEFT JOIN meals m ON m.id = s.meal_id
-                LEFT JOIN order_assignments a ON a.sale_id = s.id
-                LEFT JOIN payments p ON p.reference = s.reference
-                ORDER BY s.timestamp DESC
-              `)
-              .all();
+        await db
+          .prepare(`
+            SELECT s.*, m.name AS meal_name, a.seller_id AS assigned_seller_id,
+              a.status AS assignment_status, p.status AS payment_status, p.reference AS order_reference
+            FROM sales s LEFT JOIN meals m ON m.id = s.meal_id
+            LEFT JOIN order_assignments a ON a.sale_id = s.id
+            LEFT JOIN payments p ON p.reference = s.reference
+            ORDER BY s.timestamp DESC
+          `)
+          .all();
       res.json(sales);
+    })
+  );
+
+  app.get(
+    "/api/orders",
+    isStaff,
+    asyncHandler(async (req, res) => {
+      res.set("Cache-Control", "no-store, max-age=0");
+      if (req.user.role !== SELLER_ROLE) {
+        return res.status(403).json({ message: "Seller order access required." });
+      }
+
+      const orders = await db
+        .prepare(`
+          SELECT s.id, s.meal_id, s.quantity, s.customer_name, s.timestamp, s.pickup_time, s.pickup_date,
+            s.order_status, m.name AS meal_name, a.seller_id AS assigned_seller_id,
+            a.status AS assignment_status, p.status AS payment_status, p.reference AS order_reference
+          FROM sales s JOIN meals m ON m.id = s.meal_id
+          LEFT JOIN order_assignments a ON a.sale_id = s.id
+          LEFT JOIN payments p ON p.reference = s.reference
+          WHERE m.seller_id = ? OR (m.seller_id IS NULL AND (a.seller_id IS NULL OR a.seller_id = ?))
+          ORDER BY s.timestamp DESC
+        `)
+        .all(req.user.id, req.user.id);
+      res.json(orders);
     })
   );
 
@@ -363,11 +376,17 @@ export function registerOrdersRoutes(
       if (
         authorizationUrl.protocol !== "https:" ||
         !["checkout.paystack.com", "paystack.com"].includes(authorizationUrl.hostname) ||
+        typeof initialized.access_code !== "string" ||
+        !initialized.access_code.trim() ||
         initialized.reference !== reference
       ) {
         throw new Error("Payment provider returned invalid checkout details.");
       }
-      res.json({ authorization_url: authorizationUrl.toString(), reference });
+      res.json({
+        access_code: initialized.access_code,
+        authorization_url: authorizationUrl.toString(),
+        reference,
+      });
     } catch (error) {
       // Release the stock reservation immediately if Paystack checkout initialization failed.
       await db

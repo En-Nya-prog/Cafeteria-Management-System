@@ -115,32 +115,34 @@ export const DashboardView = ({ sales, meals, preorders, user, fetchData, setAct
       </div>
 
       <div className="dashboard-grid">
-        <Card className="dashboard-card">
-          <div className="dashboard-card-header">
-            <h3 className="dashboard-card-title">
-              <TrendingUp size={18} />
-              Top Selling Today
-            </h3>
-            <Button variant="ghost" size="xs" onClick={() => setActiveTab("reports")}>
-              View All
-            </Button>
-          </div>
-          <div className="top-meals-list">
-            {topMeals.map((item, i) => (
-              <div key={item.meal?.id || i} className="top-meal-item">
-                <div className="top-meal-rank">{i + 1}</div>
-                <div className="top-meal-info">
-                  <span className="top-meal-name">{item.meal?.name || "Unknown"}</span>
-                  <span className="top-meal-orders">{item.count} orders</span>
+        {user?.role === Role.ADMIN && (
+          <Card className="dashboard-card">
+            <div className="dashboard-card-header">
+              <h3 className="dashboard-card-title">
+                <TrendingUp size={18} />
+                Top Selling Today
+              </h3>
+              <Button variant="ghost" size="xs" onClick={() => setActiveTab("reports")}>
+                View All
+              </Button>
+            </div>
+            <div className="top-meals-list">
+              {topMeals.map((item, i) => (
+                <div key={item.meal?.id || i} className="top-meal-item">
+                  <div className="top-meal-rank">{i + 1}</div>
+                  <div className="top-meal-info">
+                    <span className="top-meal-name">{item.meal?.name || "Unknown"}</span>
+                    <span className="top-meal-orders">{item.count} orders</span>
+                  </div>
+                  <div className="top-meal-trend">
+                    <ArrowUpRight size={14} />
+                  </div>
                 </div>
-                <div className="top-meal-trend">
-                  <ArrowUpRight size={14} />
-                </div>
-              </div>
-            ))}
-            {topMeals.length === 0 && <p className="empty-list-message">No sales data yet today</p>}
-          </div>
-        </Card>
+              ))}
+              {topMeals.length === 0 && <p className="empty-list-message">No sales data yet today</p>}
+            </div>
+          </Card>
+        )}
 
         <Card className="dashboard-card">
           <div className="dashboard-card-header">

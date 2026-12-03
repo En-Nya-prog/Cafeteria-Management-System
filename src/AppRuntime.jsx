@@ -49,6 +49,34 @@ const loadSavedCart = (userId) => {
   }
 };
 
+let paystackInlineScript;
+const loadPaystackPopup = () => {
+  if (typeof window.PaystackPop === "function") return Promise.resolve(window.PaystackPop);
+  if (!paystackInlineScript) {
+    paystackInlineScript = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://js.paystack.co/v2/inline.js";
+      script.async = true;
+      script.onload = () => {
+        if (typeof window.PaystackPop === "function") {
+          resolve(window.PaystackPop);
+          return;
+        }
+        script.remove();
+        paystackInlineScript = null;
+        reject(new Error("Paystack checkout could not be loaded. Please try again."));
+      };
+      script.onerror = () => {
+        script.remove();
+        paystackInlineScript = null;
+        reject(new Error("Paystack checkout could not be loaded. Check your connection and try again."));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return paystackInlineScript;
+};
+
 export default function App() {
   const { notify, dismissNotice } = useAppMessages();
   const logoutDialog = useRef(null);
@@ -105,7 +133,11 @@ export default function App() {
     const isStaffUser = [Role.ADMIN, Role.SELLER].includes(user.role);
     const [mResult, sResult, pResult, fResult, nResult] = await Promise.allSettled([
       SyncService.getMeals(),
-      isStaffUser ? SyncService.getSales() : Promise.resolve([]),
+      user.role === Role.ADMIN
+        ? SyncService.getSales()
+        : user.role === Role.SELLER
+          ? SyncService.getOrders()
+          : Promise.resolve([]),
       SyncService.getPreOrders(),
       SyncService.getFeedback(),
       SyncService.getNotifications(),
@@ -147,6 +179,50 @@ export default function App() {
     });
   }, [user]);
 
+  const confirmPayment = useCallback(
+    async (reference) => {
+      if (!user?.id) {
+        setIsProcessingPayment(false);
+        return "error";
+      }
+      const storageKey = `pending_payment_${user.id}`;
+      try {
+        localStorage.setItem(storageKey, reference);
+        setPendingPaymentReference(reference);
+        const { status } = await SyncService.verifyPayment(reference);
+        if (status === "paid") {
+          localStorage.removeItem(storageKey);
+          setPendingPaymentReference(null);
+          setCart([]);
+          setConfirmedPayment({ reference, userId: user.id });
+          await fetchData();
+        } else if (status === "needs_review") {
+          notify("Payment was received, but the order needs staff review. Please contact the cafeteria.");
+        } else if (status === "pending") {
+          notify("Payment is still processing. Check your orders again shortly.");
+        } else if (status === "expired") {
+          localStorage.removeItem(storageKey);
+          setPendingPaymentReference(null);
+          notify("The order reservation expired before payment was confirmed. Please contact the cafeteria.");
+        } else {
+          localStorage.removeItem(storageKey);
+          setPendingPaymentReference(null);
+          notify("Payment was not completed. No order was recorded.");
+        }
+        return status;
+      } catch (error) {
+        notify(
+          `${error.message || "Unable to confirm payment."} Your reference has been saved. Choose Check again before trying another payment.`,
+          "error"
+        );
+        return "error";
+      } finally {
+        setIsProcessingPayment(false);
+      }
+    },
+    [user, fetchData, notify]
+  );
+
   useEffect(() => {
     if (!user) return undefined;
     fetchData();
@@ -187,44 +263,13 @@ export default function App() {
       notify("Checkout was cancelled. No payment was confirmed.");
       return;
     }
-    localStorage.setItem(storageKey, reference);
-    setPendingPaymentReference(reference);
-
-    SyncService.verifyPayment(reference)
-      .then(async ({ status }) => {
-        if (status === "paid") {
-          clearPaymentReturn();
-          localStorage.removeItem(storageKey);
-          setPendingPaymentReference(null);
-          setCart([]);
-          setConfirmedPayment({ reference, userId: user.id });
-          await fetchData();
-        } else if (status === "needs_review") {
-          notify("Payment was received, but the order needs staff review. Please contact the cafeteria.");
-        } else if (status === "pending") {
-          notify("Payment is still processing. Check your orders again shortly.");
-        } else if (status === "expired") {
-          clearPaymentReturn();
-          localStorage.removeItem(storageKey);
-          setPendingPaymentReference(null);
-          notify("The order reservation expired before payment was confirmed. Please contact the cafeteria.");
-        } else {
-          clearPaymentReturn();
-          localStorage.removeItem(storageKey);
-          setPendingPaymentReference(null);
-          notify("Payment was not completed. No order was recorded.");
-        }
-      })
-      .catch((error) => {
-        notify(
-          `${error.message || "Unable to confirm payment."} Your reference has been saved. Choose Check again before trying another payment.`,
-          "error"
-        );
-      });
-  }, [user, fetchData, notify]);
+    void confirmPayment(reference).then((status) => {
+      if (["paid", "expired", "failed"].includes(status)) clearPaymentReturn();
+    });
+  }, [user, confirmPayment, notify]);
 
   useEffect(() => {
-    if (["sellers", "audit-log"].includes(activeTab) && user?.role !== Role.ADMIN) {
+    if (["sellers", "audit-log", "reports"].includes(activeTab) && user?.role !== Role.ADMIN) {
       setActiveTab("dashboard");
     } else if (["inventory", "orders"].includes(activeTab) && ![Role.ADMIN, Role.SELLER].includes(user?.role)) {
       setActiveTab("dashboard");
@@ -356,21 +401,36 @@ export default function App() {
 
     setIsProcessingPayment(true);
     try {
+      const PaystackPop = await loadPaystackPopup();
       const checkout = await SyncService.initializePayment({ cart });
-      const authorizationUrl = new URL(checkout.authorization_url);
       if (
-        authorizationUrl.protocol !== "https:" ||
-        !["checkout.paystack.com", "paystack.com"].includes(authorizationUrl.hostname)
+        typeof checkout.access_code !== "string" ||
+        !checkout.access_code.trim() ||
+        typeof checkout.reference !== "string" ||
+        !checkout.reference.trim()
       ) {
-        throw new Error("Payment provider returned an invalid checkout address.");
+        throw new Error("Payment provider returned invalid checkout details.");
       }
-      window.location.assign(authorizationUrl.toString());
+      const storageKey = `pending_payment_${user.id}`;
+      localStorage.setItem(storageKey, checkout.reference);
+      setPendingPaymentReference(checkout.reference);
+      new PaystackPop().resumeTransaction(checkout.access_code, {
+        onSuccess: () => {
+          void confirmPayment(checkout.reference);
+        },
+        onCancel: () => {
+          void confirmPayment(checkout.reference);
+        },
+        onError: (error) => {
+          setIsProcessingPayment(false);
+          notify(error?.message || "Paystack checkout could not be completed.", "error");
+        },
+      });
       return false;
     } catch (error) {
+      setIsProcessingPayment(false);
       notify(error.message || "Payment failed.", "error");
       return false;
-    } finally {
-      setIsProcessingPayment(false);
     }
   };
 
@@ -382,7 +442,7 @@ export default function App() {
 
   const menuItems = [
     { id: "dashboard", label: "Dashboard", icon: LayoutDashboard, roles: [Role.ADMIN, Role.SELLER] },
-    { id: "reports", label: "Analytics", icon: TrendingUp, roles: [Role.ADMIN, Role.SELLER] },
+    { id: "reports", label: "Analytics", icon: TrendingUp, roles: [Role.ADMIN] },
     { id: "browse", label: "Menu", icon: Utensils, roles: [Role.BUYER] },
     { id: "my-orders", label: "My Orders", icon: ShoppingCart, roles: [Role.BUYER] },
     { id: "preorders", label: "Pre-Orders", icon: Clock, roles: [Role.BUYER] },
@@ -585,14 +645,20 @@ export default function App() {
                   now={currentTime}
                 />
               )}
-              {activeTab === "reports" && (
+              {activeTab === "reports" && user.role === Role.ADMIN && (
                 <ReportsView sales={sales} meals={meals} fetchData={fetchData} now={currentTime} />
               )}
               {activeTab === "inventory" && [Role.ADMIN, Role.SELLER].includes(user.role) && (
                 <InventoryView user={user} fetchData={fetchData} />
               )}
               {activeTab === "orders" && [Role.ADMIN, Role.SELLER].includes(user.role) && (
-                <OrdersView sales={sales} meals={meals} fetchData={fetchData} salesError={salesError} />
+                <OrdersView
+                  sales={sales}
+                  meals={meals}
+                  user={user}
+                  fetchData={fetchData}
+                  salesError={salesError}
+                />
               )}
               {activeTab === "seller-preorders" && user.role === Role.SELLER && (
                 <SellerPreOrdersView

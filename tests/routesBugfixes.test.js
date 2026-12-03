@@ -103,6 +103,7 @@ test("PATCH /api/preorders/:id allows Admin to update Seller-assigned pre-order"
   registerOrdersRoutes(app, {
     db,
     authenticate: pass,
+    isAdmin: pass,
     isStaff: pass,
     isBuyer: pass,
     paymentInitializationRateLimit: pass,
@@ -120,6 +121,55 @@ test("PATCH /api/preorders/:id allows Admin to update Seller-assigned pre-order"
   assert.equal(res.status, 200);
   assert.deepEqual(res.body, { success: true, status: "Ready" });
   assert.ok(queries.some((q) => q.sql.includes("INSERT INTO user_notifications")));
+});
+
+test("GET /api/sales is Admin-only while Sellers receive operational orders only", async () => {
+  const queries = [];
+  let user = { id: "seller-1", role: "Seller" };
+  const sellerOrder = { id: "order-1", meal_id: "meal-1", quantity: 1, customer_name: "Buyer" };
+  const adminSale = { id: "sale-1", total_price: 25 };
+  const db = {
+    prepare: (sql) => ({
+      all: async (...params) => {
+        queries.push({ sql, params });
+        return sql.includes("SELECT s.id, s.meal_id") ? [sellerOrder] : [adminSale];
+      },
+    }),
+  };
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = user;
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  const isAdmin = (req, res, next) =>
+    req.user.role === "Admin" ? next() : res.status(403).json({ message: "Admin access required." });
+  registerOrdersRoutes(app, {
+    db,
+    authenticate: pass,
+    isAdmin,
+    isStaff: pass,
+    isBuyer: pass,
+    paymentInitializationRateLimit: pass,
+    paymentVerificationRateLimit: pass,
+    paymentsService: {},
+  });
+
+  const sellerSales = await dispatch(app, { method: "GET", url: "/api/sales" });
+  assert.equal(sellerSales.status, 403);
+  assert.equal(queries.length, 0);
+
+  const sellerOrders = await dispatch(app, { method: "GET", url: "/api/orders" });
+  assert.equal(sellerOrders.status, 200);
+  assert.deepEqual(sellerOrders.body, [sellerOrder]);
+  assert.doesNotMatch(queries[0].sql, /total_price/);
+  assert.deepEqual(queries[0].params, ["seller-1", "seller-1"]);
+
+  user = { id: "admin-1", role: "Admin" };
+  const adminSales = await dispatch(app, { method: "GET", url: "/api/sales" });
+  assert.equal(adminSales.status, 200);
+  assert.deepEqual(adminSales.body, [adminSale]);
+  assert.match(queries[1].sql, /ORDER BY s\.timestamp DESC/);
 });
 
 test("POST /api/payments/initialize marks reservation failed if Paystack initialize fails", async () => {
@@ -161,6 +211,7 @@ test("POST /api/payments/initialize marks reservation failed if Paystack initial
   registerOrdersRoutes(app, {
     db,
     authenticate: pass,
+    isAdmin: pass,
     isStaff: pass,
     isBuyer: pass,
     paymentInitializationRateLimit: pass,
@@ -182,6 +233,70 @@ test("POST /api/payments/initialize marks reservation failed if Paystack initial
   assert.equal(res.status, 502);
   assert.equal(statusUpdates.length, 1);
   assert.match(statusUpdates[0], /^ebd_/);
+});
+
+test("POST /api/payments/initialize returns the Paystack access code for popup checkout", async () => {
+  let referenceFromPaystack;
+  const db = {
+    transaction: (fn) => (...args) => fn(...args),
+    prepare: (sql) => ({
+      get: async () => {
+        if (sql.includes("FROM meals")) {
+          return {
+            id: "meal-1",
+            name: "Jollof",
+            price: 20,
+            stock: 10,
+            availability_status: "available",
+            available_start: "00:00",
+            available_end: "23:59",
+            available_days: "0,1,2,3,4,5,6",
+          };
+        }
+        return { quantity: 0 };
+      },
+      run: async () => ({ changes: 1 }),
+      all: async () => [],
+    }),
+  };
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "buyer-1", role: "Buyer", name: "Buyer", email: "buyer@example.com" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerOrdersRoutes(app, {
+    db,
+    authenticate: pass,
+    isAdmin: pass,
+    isStaff: pass,
+    isBuyer: pass,
+    paymentInitializationRateLimit: pass,
+    paymentVerificationRateLimit: pass,
+    paymentsService: {
+      paystackRequest: async (_endpoint, options) => {
+        referenceFromPaystack = JSON.parse(options.body).reference;
+        return {
+          authorization_url: "https://checkout.paystack.com/checkout-test",
+          access_code: "access-code-test",
+          reference: referenceFromPaystack,
+        };
+      },
+    },
+    appBaseUrl: "https://cafeteria.example",
+  });
+
+  const res = await dispatch(app, {
+    method: "POST",
+    url: "/api/payments/initialize",
+    body: { cart: [{ meal_id: "meal-1", quantity: 1 }] },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, {
+    access_code: "access-code-test",
+    authorization_url: "https://checkout.paystack.com/checkout-test",
+    reference: referenceFromPaystack,
+  });
 });
 
 test("POST /api/sales records walk-in sales as completed and syncs CSV", async () => {
@@ -214,6 +329,7 @@ test("POST /api/sales records walk-in sales as completed and syncs CSV", async (
   registerOrdersRoutes(app, {
     db,
     authenticate: pass,
+    isAdmin: pass,
     isStaff: pass,
     isBuyer: pass,
     paymentInitializationRateLimit: pass,
@@ -319,6 +435,7 @@ test("POST /api/sales refuses a Seller walk-in sale for another Seller's meal", 
   registerOrdersRoutes(app, {
     db,
     authenticate: pass,
+    isAdmin: pass,
     isStaff: pass,
     isBuyer: pass,
     paymentInitializationRateLimit: pass,
@@ -371,6 +488,7 @@ test("POST /api/preorders rejects stock already reserved by another pre-order", 
   registerOrdersRoutes(app, {
     db,
     authenticate: pass,
+    isAdmin: pass,
     isStaff: pass,
     isBuyer: pass,
     paymentInitializationRateLimit: pass,

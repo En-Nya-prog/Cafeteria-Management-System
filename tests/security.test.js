@@ -7,6 +7,18 @@ import test from "node:test";
 import pg from "pg";
 import { databaseConnectionOptions } from "../lib/databaseConnection.js";
 import { matchingMfaCounter, sealMfa, staffMfaKey, unsealMfa } from "../lib/staffMfa.js";
+import { securityHeadersMiddleware } from "../server/middleware/security.js";
+
+test("production CSP allows the Paystack popup without allowing external framing", () => {
+  const headers = {};
+  securityHeadersMiddleware(true)({}, { setHeader: (name, value) => (headers[name] = value) }, () => {});
+
+  const policy = headers["Content-Security-Policy"];
+  assert.match(policy, /script-src 'self' https:\/\/js\.paystack\.co/);
+  assert.match(policy, /connect-src 'self' https:\/\/api\.paystack\.co https:\/\/checkout\.paystack\.com/);
+  assert.match(policy, /frame-src 'self' https:\/\/checkout\.paystack\.com/);
+  assert.match(policy, /frame-ancestors 'none'/);
+});
 
 test("remote PostgreSQL settings always verify the server certificate", () => {
   const options = databaseConnectionOptions("postgresql://user:pass@db.example/test?sslmode=no-verify", { ca: "test\\nca" });
