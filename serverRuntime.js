@@ -74,8 +74,13 @@ export async function createApp(expressFramework = express, httpServer) {
 
   const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
   const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
-  if (verifiedBuyersOnly && (!googleClientId || !googleClientSecret)) {
-    throw new Error("Configure Google OAuth to require verified Buyer accounts.");
+  const missingGoogleConfig = [];
+  if (!googleClientId) missingGoogleConfig.push("GOOGLE_CLIENT_ID");
+  if (!googleClientSecret) missingGoogleConfig.push("GOOGLE_CLIENT_SECRET");
+  if (verifiedBuyersOnly && missingGoogleConfig.length > 0) {
+    throw new Error(
+      `Configure Google OAuth to require verified Buyer accounts. Missing: ${missingGoogleConfig.join(", ")}.`
+    );
   }
   const googleCallbackPath = "/api/auth/google/callback";
   const googleRedirectUri =
