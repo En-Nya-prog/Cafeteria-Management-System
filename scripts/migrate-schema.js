@@ -8,7 +8,7 @@ if (!connectionString) throw new Error("Set DATABASE_MIGRATION_URL to the Postgr
 const runtimeRole = process.env.DATABASE_RUNTIME_ROLE;
 const quote = (identifier) => `"${identifier.replaceAll('"', '""')}"`;
 const runtimeTables = [
-  "meals", "users", "sessions", "staff_mfa", "sales", "preorders", "feedback", "notifications",
+  "meals", "users", "sessions", "google_link_challenges", "staff_mfa", "sales", "preorders", "feedback", "notifications",
   "user_notifications", "rate_limits", "payments", "payment_items", "seller_order_notification_deliveries",
   "order_assignments",
 ];

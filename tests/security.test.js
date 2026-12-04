@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, scryptSync } from "node:crypto";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -51,8 +52,15 @@ test("Buyer and Seller permissions, staff MFA, and database audit events", {
   try {
     await admin.query(`CREATE SCHEMA ${schema}`);
     url.searchParams.set("options", "-c search_path=" + schema);
+    server = createServer();
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = server.address().port;
     Object.assign(process.env, {
       DATABASE_URL: url.href, NODE_ENV: "development", DISABLE_HMR: "true",
+      APP_BASE_URL: `http://127.0.0.1:${port}`,
       PRODUCTS_CSV_PATH: csv, REQUIRE_VERIFIED_BUYERS: "true",
       GOOGLE_CLIENT_ID: "mock-client", GOOGLE_CLIENT_SECRET: "mock-secret",
       STAFF_MFA_KEY: randomBytes(32).toString("hex"),
@@ -60,9 +68,8 @@ test("Buyer and Seller permissions, staff MFA, and database audit events", {
     });
     const { createApp } = await import("../serverRuntime.js");
     app = await createApp();
-    server = app.listen(0, "127.0.0.1");
-    await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
-    const origin = "http://127.0.0.1:" + server.address().port;
+    server.on("request", app);
+    const origin = "http://127.0.0.1:" + port;
     db = new pg.Client({ connectionString: url.href });
     await db.connect();
     await db.query(`
@@ -74,6 +81,12 @@ test("Buyer and Seller permissions, staff MFA, and database audit events", {
       INSERT INTO sales(id,meal_id,quantity,user_id,order_status)
         VALUES ('buyer-order','owned-meal',1,'user-customer','new'), ('other-order','owned-meal',1,'buyer-other','new');
     `);
+    const buyerPasswordSalt = randomBytes(16).toString("hex");
+    const buyerPasswordHash = `${buyerPasswordSalt}:${scryptSync("BuyerLinkPass123", buyerPasswordSalt, 64).toString("hex")}`;
+    await db.query(
+      "INSERT INTO users(id,name,email,role,password) VALUES($1,$2,$3,$4,$5)",
+      ["buyer-link-test", "Link Buyer", "google-link@example.invalid", "Buyer", buyerPasswordHash]
+    );
     async function session(id, mfaVerified = false) {
       const token = randomBytes(32).toString("hex");
       await db.query("INSERT INTO sessions(token_hash,user_id,expires_at,mfa_verified) VALUES($1,$2,$3,$4)", [
@@ -98,7 +111,75 @@ test("Buyer and Seller permissions, staff MFA, and database audit events", {
     assert.equal((await request("audit-log", buyer)).status, 403);
     assert.equal((await request("audit-log", seller)).status, 403);
     assert.equal((await request("audit-log?before=9999999999999999999", adminCookie)).status, 400);
-    assert.equal((await request("auth/google/link", buyer, "POST", {})).status, 404);
+    assert.equal(
+      (await request("auth/google/link", null, "POST", {
+        email: "google-link@example.invalid",
+        password: "wrong-password",
+      })).status,
+      401
+    );
+    const originalFetch = globalThis.fetch;
+    let profileEmail = "different-google@example.invalid";
+    globalThis.fetch = async (input, options) => {
+      const url = String(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        return new Response(JSON.stringify({ access_token: "mock-access-token" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://openidconnect.googleapis.com/v1/userinfo") {
+        return new Response(
+          JSON.stringify({
+            sub: "buyer-link-google-subject",
+            email: profileEmail,
+            email_verified: true,
+            name: "Link Buyer",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return originalFetch(input, options);
+    };
+    try {
+      const beginGoogleLink = async () => {
+        const response = await request("auth/google/link", null, "POST", {
+          email: "google-link@example.invalid",
+          password: "BuyerLinkPass123",
+        });
+        assert.equal(response.status, 200);
+        const { authorizationUrl } = await response.json();
+        return {
+          state: new URL(authorizationUrl).searchParams.get("state"),
+          cookie: response.headers.get("set-cookie").split(";")[0],
+        };
+      };
+      const completeGoogleLink = async ({ state, cookie }) =>
+        originalFetch(`${origin}/api/auth/google/callback?state=${encodeURIComponent(state)}&code=mock-code`, {
+          headers: { cookie },
+          redirect: "manual",
+        });
+
+      const mismatchedLink = await beginGoogleLink();
+      const mismatchResponse = await completeGoogleLink(mismatchedLink);
+      assert.match(mismatchResponse.headers.get("location"), /google_signin=link_email_mismatch/);
+      assert.equal(
+        (await db.query("SELECT google_subject FROM users WHERE id = 'buyer-link-test'")).rows[0].google_subject,
+        null
+      );
+
+      profileEmail = "google-link@example.invalid";
+      const validLink = await beginGoogleLink();
+      const linkedResponse = await completeGoogleLink(validLink);
+      assert.equal(linkedResponse.status, 302);
+      assert.match(linkedResponse.headers.get("set-cookie"), /ebd_session=/);
+      assert.equal(
+        (await db.query("SELECT google_subject FROM users WHERE id = 'buyer-link-test'")).rows[0].google_subject,
+        "buyer-link-google-subject"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
     const orders = await (await request("my-orders", buyer)).json();
     assert.deepEqual(orders.map(order => order.id), ["buyer-order"]);
     assert.equal((await request("sales/buyer-order/status", unauthorizedSeller, "PATCH", { status: "accepted" })).status, 403);

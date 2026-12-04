@@ -5,16 +5,21 @@ import loginIllustration from "../login-illustration.png";
 import googleLogo from "../google-logo.png";
 import { Button, Input } from "../components/UI.jsx";
 
-export const AuthView = ({ handleLogin, handleRegister }) => {
+export const AuthView = ({ handleLogin, handleRegister, handleGoogleLink }) => {
   const [mode, setMode] = useState("login");
   const [passwordRegistration, setPasswordRegistration] = useState(false);
   const [mfa, setMfa] = useState(null);
   const [mfaCode, setMfaCode] = useState("");
+  const [canLinkGoogle, setCanLinkGoogle] = useState(
+    () => ["existing", "link_email_mismatch"].includes(new URLSearchParams(window.location.search).get("google_signin"))
+  );
   const [formData, setFormData] = useState({ name: "", email: "", password: "", confirmPassword: "" });
   const [error, setError] = useState(() => {
     const result = new URLSearchParams(window.location.search).get("google_signin");
     if (result === "unavailable") return "Google sign-in is not configured yet.";
-    if (result === "existing") return "An account already uses this email. Sign in with your email and password.";
+    if (result === "existing") return "An account already uses this email. Enter its password, then link it to Google.";
+    if (result === "link_email_mismatch") return "Choose the same Google account that uses this cafeteria account's email.";
+    if (result === "google_already_linked") return "That Google account is already linked to another cafeteria account. Contact the administrator.";
     if (result === "failed") return "Google sign-in did not complete. Please try again.";
     return "";
   });
@@ -49,6 +54,7 @@ export const AuthView = ({ handleLogin, handleRegister }) => {
     setMode(next);
     setMfa(null);
     setMfaCode("");
+    setCanLinkGoogle(false);
     setError("");
     setFormData((previous) => ({ ...previous, password: "", confirmPassword: "" }));
   };
@@ -56,6 +62,7 @@ export const AuthView = ({ handleLogin, handleRegister }) => {
   const onSubmit = async (event) => {
     event.preventDefault();
     setError("");
+    setCanLinkGoogle(false);
     setIsSubmitting(true);
 
     try {
@@ -85,6 +92,22 @@ export const AuthView = ({ handleLogin, handleRegister }) => {
       }
     } catch (err) {
       setError(err?.message || "Authentication failed.");
+      if (err?.code === "GOOGLE_LINK_REQUIRED") setCanLinkGoogle(true);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const onLinkGoogle = async () => {
+    setError("");
+    setIsSubmitting(true);
+    try {
+      if (!formData.email || !formData.password) {
+        throw new Error("Enter the existing account email and password first.");
+      }
+      await handleGoogleLink(formData.email, formData.password);
+    } catch (err) {
+      setError(err?.message || "Unable to link this account with Google.");
     } finally {
       setIsSubmitting(false);
     }
@@ -207,10 +230,28 @@ export const AuthView = ({ handleLogin, handleRegister }) => {
               </Button>
             )}
             {mode === "login" && !mfa && (
-              <a className="google-signin-link" href="/api/auth/google">
-                <img src={googleLogo} alt="" width={20} height={20} />
-                Sign in with Google
-              </a>
+              <>
+                <a className="google-signin-link" href="/api/auth/google">
+                  <img src={googleLogo} alt="" width={20} height={20} />
+                  Sign in with Google
+                </a>
+                {canLinkGoogle && (
+                  <>
+                    <p className="login-link-instruction">
+                      To connect an existing Buyer account, enter its current password above, then continue with the
+                      same Google email.
+                    </p>
+                    <button
+                      type="button"
+                      className="google-signin-link"
+                      onClick={onLinkGoogle}
+                      disabled={isSubmitting}
+                    >
+                      {isSubmitting ? "Please wait…" : "Link existing account with Google"}
+                    </button>
+                  </>
+                )}
+              </>
             )}
           </div>
 

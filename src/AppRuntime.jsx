@@ -293,6 +293,11 @@ export default function App() {
     );
   };
 
+  const handleGoogleLink = async (email, password) => {
+    const { authorizationUrl } = await SyncService.startGoogleLink({ email, password });
+    window.location.assign(authorizationUrl);
+  };
+
   const handleRegister = async ({ name, email, password }) => {
     const userData = await SyncService.register({ name, email, password });
     setUser(userData);
@@ -434,7 +439,9 @@ export default function App() {
     }
   };
 
-  if (!user) return <AuthView handleLogin={handleLogin} handleRegister={handleRegister} />;
+  if (!user) {
+    return <AuthView handleLogin={handleLogin} handleRegister={handleRegister} handleGoogleLink={handleGoogleLink} />;
+  }
 
   const unreadNotificationCount = [Role.BUYER, Role.SELLER].includes(user?.role)
     ? notifications.filter((n) => !n.read_at).length

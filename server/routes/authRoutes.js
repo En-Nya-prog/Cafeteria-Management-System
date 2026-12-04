@@ -124,7 +124,7 @@ export function registerAuthRoutes(
       code_challenge: crypto.createHash("sha256").update(verifier).digest("base64url"),
       code_challenge_method: "S256",
     });
-    return authorize.href;
+    return { state, authorizationUrl: authorize.href };
   };
 
   app.get("/api/auth/google", loginRateLimit, (req, res) => {
@@ -134,8 +134,60 @@ export function registerAuthRoutes(
     if (`${req.protocol}://${req.get("host")}` !== origin) {
       return res.redirect(`${origin}/api/auth/google`);
     }
-    return res.redirect(startGoogleAuthorization(res));
+    return res.redirect(startGoogleAuthorization(res).authorizationUrl);
   });
+
+  app.post(
+    "/api/auth/google/link",
+    loginRateLimit,
+    asyncHandler(async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      if (!googleRedirectUri) {
+        return res.status(503).json({ message: "Google sign-in is not configured yet." });
+      }
+
+      const { email, password } = req.body || {};
+      if (
+        typeof email !== "string" ||
+        typeof password !== "string" ||
+        !email.trim() ||
+        email.length > 254 ||
+        !password ||
+        password.length > 128
+      ) {
+        return res.status(400).json({ message: "Email and password are required." });
+      }
+
+      const account = await db
+        .prepare("SELECT id, email, role, password, google_subject FROM users WHERE email = ?")
+        .get(email.trim().toLowerCase());
+      if (!account || !(await verifyPassword(password, account.password))) {
+        return res.status(401).json({ message: "Invalid email or password." });
+      }
+      if (account.role !== CUSTOMER_ROLE) {
+        return res.status(403).json({ message: "Only Buyer accounts can be linked to Google." });
+      }
+      if (account.google_subject) {
+        return res.status(409).json({ message: "This Buyer account is already linked to Google." });
+      }
+
+      const origin = new URL(googleRedirectUri).origin;
+      if (`${req.protocol}://${req.get("host")}` !== origin) {
+        return res.status(409).json({
+          message: "Open the cafeteria app at its configured address before linking Google.",
+        });
+      }
+
+      const { state, authorizationUrl } = startGoogleAuthorization(res);
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      const stateHash = crypto.createHash("sha256").update(state).digest("hex");
+      await db.prepare("DELETE FROM google_link_challenges WHERE expires_at <= ?").run(new Date().toISOString());
+      await db
+        .prepare("INSERT INTO google_link_challenges (state_hash, user_id, expires_at) VALUES (?, ?, ?)")
+        .run(stateHash, account.id, expiresAt);
+      return res.json({ authorizationUrl });
+    })
+  );
 
   app.get(
     googleCallbackPath,
@@ -227,7 +279,53 @@ export function registerAuthRoutes(
       }
 
       const findGoogleUser = db.prepare("SELECT id FROM users WHERE google_subject = ?");
-      let user = await findGoogleUser.get(profile.sub);
+      const stateHash = crypto.createHash("sha256").update(transaction[1]).digest("hex");
+      const linkChallenge = await db
+        .prepare("DELETE FROM google_link_challenges WHERE state_hash = ? AND expires_at > ? RETURNING user_id")
+        .get(stateHash, new Date().toISOString());
+      let user;
+
+      if (linkChallenge) {
+        const account = await db
+          .prepare("SELECT id, email, role, google_subject FROM users WHERE id = ?")
+          .get(linkChallenge.user_id);
+        if (!account || account.role !== CUSTOMER_ROLE) {
+          return res.redirect("/?google_signin=failed");
+        }
+        if (account.email?.trim().toLowerCase() !== email) {
+          return res.redirect("/?google_signin=link_email_mismatch");
+        }
+
+        const existingGoogleUser = await findGoogleUser.get(profile.sub);
+        if (account.google_subject && account.google_subject !== profile.sub) {
+          return res.redirect("/?google_signin=google_already_linked");
+        }
+        if (existingGoogleUser && existingGoogleUser.id !== account.id) {
+          return res.redirect("/?google_signin=google_already_linked");
+        }
+
+        if (account.google_subject === profile.sub) {
+          user = account;
+        } else {
+          try {
+            user = await db
+              .prepare(`
+                UPDATE users SET google_subject = ?
+                WHERE id = ? AND role = ? AND google_subject IS NULL AND lower(email) = ?
+                RETURNING id
+              `)
+              .get(profile.sub, account.id, CUSTOMER_ROLE, email);
+          } catch (error) {
+            if (error.code === "23505") {
+              return res.redirect("/?google_signin=google_already_linked");
+            }
+            throw error;
+          }
+          if (!user) return res.redirect("/?google_signin=google_already_linked");
+        }
+      } else {
+        user = await findGoogleUser.get(profile.sub);
+      }
       if (!user) {
         const name =
           (typeof profile.name === "string" && profile.name.trim().slice(0, 120)) || email.slice(0, 120);
@@ -277,7 +375,8 @@ export function registerAuthRoutes(
       }
       if (verifiedBuyersOnly && user.role === CUSTOMER_ROLE && !user.google_subject) {
         return res.status(403).json({
-          message: "This Buyer account needs verified Google sign-in. Contact the cafeteria for help with your existing account.",
+          code: "GOOGLE_LINK_REQUIRED",
+          message: "This Buyer account needs verified Google sign-in. Enter your password and choose Link existing account with Google.",
         });
       }
       const auditContext = requestContext.getStore();

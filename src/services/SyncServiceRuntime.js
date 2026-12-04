@@ -49,6 +49,7 @@ const readError = async (res, fallback) => {
   const data = await res.json().catch(() => ({}));
   const error = new Error(data.message || fallback);
   error.status = res.status;
+  if (typeof data.code === "string") error.code = data.code;
   return error;
 };
 
@@ -174,6 +175,16 @@ export const SyncService = {
       throw await readError(res, "Invalid email or password");
     }
 
+    return res.json();
+  },
+
+  async startGoogleLink({ email, password }) {
+    const res = await fetch(`${API_BASE}/auth/google/link`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    });
+    if (!res.ok) throw await readError(res, "Unable to link this account with Google.");
     return res.json();
   },
 
