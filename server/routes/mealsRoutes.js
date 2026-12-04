@@ -154,43 +154,81 @@ export function registerMealsRoutes(app, { db, isStaff, isVercel, uploadsDir, ap
         return res.status(400).json({ message: "Invalid meal details." });
       }
 
-      const existingMeal = await db.prepare("SELECT seller_id FROM meals WHERE id = ?").get(id.trim());
+      const existingMeal = await db.prepare("SELECT seller_id, available_days FROM meals WHERE id = ?").get(id.trim());
       if (req.user.role === SELLER_ROLE && existingMeal && existingMeal.seller_id !== req.user.id) {
         return res.status(403).json({ message: "You can only manage foods that you added." });
       }
 
-      const savedImageUrl = req.file ? await saveUploadedImage(req.file) : resolvedImageUrl;
       const sellerId = req.user.role === SELLER_ROLE ? req.user.id : null;
-      const savedMeal = await db
-        .prepare(`
-          INSERT INTO meals (id, name, category, description, price, stock, image_url, available_start, available_end, seller_id, availability_status, available_days)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT (id) DO UPDATE SET
-            name = EXCLUDED.name, category = EXCLUDED.category, description = EXCLUDED.description,
-            price = EXCLUDED.price, stock = EXCLUDED.stock, image_url = EXCLUDED.image_url,
-            available_start = EXCLUDED.available_start, available_end = EXCLUDED.available_end,
-            availability_status = EXCLUDED.availability_status, available_days = COALESCE(?, meals.available_days)
-          WHERE ? = ? OR meals.seller_id = ?
-          RETURNING id, item_code
-        `)
-        .get(
-          id.trim(),
-          name.trim(),
-          category.trim(),
-          description || "",
-          parsedPrice,
-          parsedStock,
-          savedImageUrl,
-          available_start,
-          available_end,
-          sellerId,
-          normalizedAvailability,
-          normalizedDays || DAILY_MEAL_DAYS,
-          normalizedDays,
-          req.user.role,
-          ADMIN_ROLE,
-          req.user.id
-        );
+      const availableDays =
+        normalizedDays || normalizeMealDays(existingMeal?.available_days) || DAILY_MEAL_DAYS;
+      const hasScheduleDuplicate = async () => {
+        const existingMeals = await db
+          .prepare(`
+            SELECT id, available_days FROM meals
+            WHERE seller_id = ? AND lower(trim(name)) = ? AND id <> ?
+          `)
+          .all(sellerId, name.trim().toLowerCase(), id.trim());
+        const selectedDays = new Set(availableDays.split(","));
+        return existingMeals.some((meal) => {
+          const mealDays = (normalizeMealDays(meal.available_days) || DAILY_MEAL_DAYS).split(",");
+          return mealDays.some((day) => selectedDays.has(day));
+        });
+      };
+      const duplicateResponse = () =>
+        res.status(409).json({
+          message:
+            "You already have this meal on one or more of those days. Edit the existing meal to update its stock or availability.",
+        });
+      if (sellerId && (await hasScheduleDuplicate())) return duplicateResponse();
+
+      const savedImageUrl = req.file ? await saveUploadedImage(req.file) : resolvedImageUrl;
+      const saveMeal = async () => {
+        if (sellerId) {
+          await db
+            .prepare("SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))")
+            .get(sellerId, name.trim().toLowerCase());
+          if (await hasScheduleDuplicate()) {
+            return { duplicate: true, savedMeal: null };
+          }
+        }
+
+        const savedMeal = await db
+          .prepare(`
+            INSERT INTO meals (id, name, category, description, price, stock, image_url, available_start, available_end, seller_id, availability_status, available_days)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET
+              name = EXCLUDED.name, category = EXCLUDED.category, description = EXCLUDED.description,
+              price = EXCLUDED.price, stock = EXCLUDED.stock, image_url = EXCLUDED.image_url,
+              available_start = EXCLUDED.available_start, available_end = EXCLUDED.available_end,
+              availability_status = EXCLUDED.availability_status, available_days = COALESCE(?, meals.available_days)
+            WHERE ? = ? OR meals.seller_id = ?
+            RETURNING id, item_code
+          `)
+          .get(
+            id.trim(),
+            name.trim(),
+            category.trim(),
+            description || "",
+            parsedPrice,
+            parsedStock,
+            savedImageUrl,
+            available_start,
+            available_end,
+            sellerId,
+            normalizedAvailability,
+            normalizedDays || DAILY_MEAL_DAYS,
+            normalizedDays,
+            req.user.role,
+            ADMIN_ROLE,
+            req.user.id
+          );
+        return { duplicate: false, savedMeal };
+      };
+      const result =
+        req.user.role === SELLER_ROLE ? await db.transaction(saveMeal)() : await saveMeal();
+      if (result.duplicate) return duplicateResponse();
+      const savedMeal = result.savedMeal;
 
       if (!savedMeal) {
         return res.status(403).json({ message: "You can only manage foods that you added." });

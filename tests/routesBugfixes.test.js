@@ -401,6 +401,91 @@ test("POST /api/meals skips buyer notifications when notify_buyers is false", as
   assert.equal(queriedBuyers, false);
 });
 
+test("Seller cannot add a meal on an overlapping weekday and can update its existing stock", async () => {
+  const meals = [
+    { id: "seller-waakye", name: "Waakye", seller_id: "seller-1", available_days: "1,3" },
+  ];
+  const inserted = [];
+  const db = {
+    transaction: (callback) => (...args) => callback(...args),
+    prepare: (sql) => ({
+      get: async (...params) => {
+        if (sql.includes("SELECT seller_id, available_days FROM meals")) {
+          const meal = meals.find((candidate) => candidate.id === params[0]);
+          return meal ? { seller_id: meal.seller_id, available_days: meal.available_days } : undefined;
+        }
+        if (sql.includes("INSERT INTO meals")) {
+          inserted.push(params[0]);
+          return { id: params[0], item_code: 3 };
+        }
+        return {};
+      },
+      all: async (...params) => {
+        if (sql.includes("SELECT id, available_days FROM meals")) {
+          return meals.filter(
+            (meal) =>
+              meal.seller_id === params[0] &&
+              meal.name.toLowerCase() === params[1] &&
+              meal.id !== params[2]
+          );
+        }
+        return [];
+      },
+      run: async () => ({ changes: 1 }),
+    }),
+  };
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "seller-1", role: "Seller", name: "Seller" };
+    next();
+  });
+  const pass = (_req, _res, next) => next();
+  registerMealsRoutes(app, {
+    db,
+    isStaff: pass,
+    isVercel: true,
+    uploadsDir: "/tmp",
+    appBaseUrl: "https://cafeteria.example",
+    syncToCsv: async () => {},
+  });
+  const meal = (id, days, stock) => ({
+    id,
+    name: "Waakye",
+    category: "Lunch Meals",
+    price: 20,
+    stock,
+    available_start: "11:30",
+    available_end: "15:00",
+    available_days: days,
+    notify_buyers: false,
+  });
+
+  const duplicate = await dispatch(app, {
+    method: "POST",
+    url: "/api/meals",
+    body: meal("duplicate-waakye", "3,4", 10),
+  });
+  assert.equal(duplicate.status, 409);
+  assert.match(duplicate.body.message, /Edit the existing meal to update its stock/);
+  assert.deepEqual(inserted, []);
+
+  const anotherDay = await dispatch(app, {
+    method: "POST",
+    url: "/api/meals",
+    body: meal("tuesday-waakye", "2", 10),
+  });
+  assert.equal(anotherDay.status, 200);
+  assert.deepEqual(inserted, ["tuesday-waakye"]);
+
+  const edit = await dispatch(app, {
+    method: "POST",
+    url: "/api/meals",
+    body: meal("seller-waakye", "1,3", 25),
+  });
+  assert.equal(edit.status, 200);
+  assert.deepEqual(inserted, ["tuesday-waakye", "seller-waakye"]);
+});
+
 test("POST /api/sales refuses a Seller walk-in sale for another Seller's meal", async () => {
   let insertedSale = false;
   const db = {

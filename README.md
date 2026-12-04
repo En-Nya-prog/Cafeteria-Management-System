@@ -30,7 +30,7 @@ The development server creates demo accounts and sample meals only when their re
 | Seller | `seller@ebd.com` | `seller123` |
 | Buyer | `student@ebd.com` | `student123` |
 
-These credentials are for local development only. Do not expose a development server publicly. Public registration creates Buyer accounts. Administrators can create Seller accounts from the **Sellers** page. Sellers can add, edit, and remove only the foods they created; administrators can manage the full menu.
+These credentials are for local development only. Do not expose a development server publicly. Public registration creates Buyer accounts. Administrators can create Seller accounts from the **Sellers** page. Sellers can add, edit, and remove only the foods they created; the same meal name cannot be added twice for overlapping available weekdays, so sellers should edit the existing meal to update its stock or schedule. Administrators can manage the full menu.
 
 ## Vercel deployment
 
